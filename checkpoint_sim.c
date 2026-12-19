@@ -13,6 +13,9 @@
 #define CHECKPOINT_FILE "checkpoint.txt"
 #define TEMP_FILE "checkpoint.tmp"
 
+#define BAR_WIDTH 10
+#define CLEAR_LINE "\r\033[K"
+
 typedef struct {
     int last_n;
     long long current_sum;
@@ -23,6 +26,22 @@ static volatile sig_atomic_t stop_requested = 0;
 static void handle_child_signal(int sig) {
     (void)sig;
     stop_requested = 1;
+}
+
+static void print_progress(int n, long long sum, int checkpointed) {
+    int percent = n * 100 / TARGET_N;
+    int filled = n * BAR_WIDTH / TARGET_N;
+
+    printf(CLEAR_LINE "[Child %d] [", getpid());
+    for (int k = 0; k < BAR_WIDTH; k++) {
+        putchar(k < filled ? '#' : '-');
+    }
+    printf("] %%%d | adım %d | toplam %lld", percent, n, sum);
+
+    if (checkpointed) {
+        printf(" | checkpoint alindi\n");
+    }
+    fflush(stdout);
 }
 
 static int load_checkpoint(const char *path, Checkpoint *cp) {
@@ -111,7 +130,7 @@ static void run_worker(void) {
 
     for (int i = cp.last_n + 1; i <= TARGET_N; i++) {
         if (stop_requested) {
-            printf("[Child %d] Sinyal alindi, %d. adimda durduruldu.\n", getpid(), i - 1);
+            printf(CLEAR_LINE "[Child %d] Sinyal alindi, %d. adimda durduruldu.\n", getpid(), i - 1);
             fflush(stdout);
             _exit(2);
         }
@@ -121,14 +140,17 @@ static void run_worker(void) {
 
         usleep(150000);
 
+        int checkpointed = 0;
         if (i % STEP_INTERVAL == 0) {
             if (save_checkpoint_atomic(CHECKPOINT_FILE, TEMP_FILE, &cp) != 0) {
+                printf("\n");
                 perror("[Child] Checkpoint kaydedilemedi");
                 _exit(1);
             }
-            printf("[Child %d] Checkpoint kaydedildi: n=%d, sum=%lld\n", getpid(), cp.last_n, cp.current_sum);
-            fflush(stdout);
+            checkpointed = 1;
         }
+
+        print_progress(cp.last_n, cp.current_sum, checkpointed);
     }
 
     printf("[Child %d] Hesaplama tamamlandi! Toplam (1..%d) = %lld\n", getpid(), TARGET_N, cp.current_sum);
@@ -190,7 +212,7 @@ int main(void) {
         if (WIFEXITED(wait_status)) {
             int code = WEXITSTATUS(wait_status);
             if (code == 0 && is_computation_finished()) {
-                printf("[Parent %d] Tum adimlar basariyla bitti.\n", getpid());
+                printf("[Parent %d] Tum adimlar basariyla tamamlandi.\n", getpid());
                 break;
             }
             printf("[Parent %d] Child (PID=%d) exit kodu %d ile cikti, yeniden baslatiliyor...\n", getpid(), pid, code);
