@@ -1,0 +1,192 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define TARGET_N 100
+#define STEP_INTERVAL 10
+#define CHECKPOINT_FILE "checkpoint.txt"
+#define TEMP_FILE "checkpoint.tmp"
+
+typedef struct {
+    int last_n;
+    long long current_sum;
+} Checkpoint;
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void handle_child_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
+
+static int load_checkpoint(const char *path, Checkpoint *cp) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        cp->last_n = 0;
+        cp->current_sum = 0;
+        return 0;
+    }
+
+    int n = 0;
+    long long sum = 0;
+    int matched = fscanf(fp, "%d %lld", &n, &sum);
+    fclose(fp);
+
+    if (matched != 2 || n < 0 || n > TARGET_N || sum < 0) {
+        cp->last_n = 0;
+        cp->current_sum = 0;
+        return -1;
+    }
+
+    cp->last_n = n;
+    cp->current_sum = sum;
+    return 1;
+}
+
+static int save_checkpoint_atomic(const char *target_path, const char *tmp_path, const Checkpoint *cp) {
+    FILE *fp = fopen(tmp_path, "w");
+    if (!fp) {
+        return -1;
+    }
+
+    if (fprintf(fp, "%d %lld\n", cp->last_n, cp->current_sum) < 0) {
+        fclose(fp);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    if (fflush(fp) != 0) {
+        fclose(fp);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    int fd = fileno(fp);
+    if (fd >= 0) {
+        fsync(fd);
+    }
+
+    if (fclose(fp) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+
+    if (rename(tmp_path, target_path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+
+    return 0;
+}
+
+static void run_worker(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_child_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    Checkpoint cp;
+    int status = load_checkpoint(CHECKPOINT_FILE, &cp);
+    if (status < 0) {
+        fprintf(stderr, "[Child %d] Bozuk checkpoint bulundu, 0'dan baslaniyor.\n", getpid());
+    } else if (status == 1) {
+        printf("[Child %d] Checkpoint yuklendi: last_n=%d, sum=%lld\n", getpid(), cp.last_n, cp.current_sum);
+        fflush(stdout);
+    } else {
+        printf("[Child %d] Checkpoint yok, 1'den baslaniyor.\n", getpid());
+        fflush(stdout);
+    }
+
+    if (cp.last_n >= TARGET_N) {
+        _exit(0);
+    }
+
+    for (int i = cp.last_n + 1; i <= TARGET_N; i++) {
+        if (stop_requested) {
+            printf("[Child %d] Sinyal alindi, %d. adimda durduruldu.\n", getpid(), i - 1);
+            fflush(stdout);
+            _exit(2);
+        }
+
+        cp.current_sum += i;
+        cp.last_n = i;
+
+        usleep(150000);
+
+        if (i % STEP_INTERVAL == 0) {
+            if (save_checkpoint_atomic(CHECKPOINT_FILE, TEMP_FILE, &cp) != 0) {
+                perror("[Child] Checkpoint kaydedilemedi");
+                _exit(1);
+            }
+            printf("[Child %d] Checkpoint kaydedildi: n=%d, sum=%lld\n", getpid(), cp.last_n, cp.current_sum);
+            fflush(stdout);
+        }
+    }
+
+    printf("[Child %d] Hesaplama tamamlandi! Toplam (1..%d) = %lld\n", getpid(), TARGET_N, cp.current_sum);
+    fflush(stdout);
+    _exit(0);
+}
+
+static int is_computation_finished(void) {
+    Checkpoint cp;
+    if (load_checkpoint(CHECKPOINT_FILE, &cp) == 1 && cp.last_n >= TARGET_N) {
+        return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    int attempt = 0;
+
+    while (!is_computation_finished()) {
+        attempt++;
+        pid_t pid = fork();
+
+        if (pid < 0) {
+            perror("fork basarisiz");
+            return EXIT_FAILURE;
+        }
+
+        if (pid == 0) {
+            run_worker();
+        }
+
+        printf("[Parent %d] Child #%d baslatildi (PID=%d)\n", getpid(), attempt, pid);
+        fflush(stdout);
+
+        int wait_status = 0;
+        pid_t waited = waitpid(pid, &wait_status, 0);
+        if (waited < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("waitpid hatasi");
+            return EXIT_FAILURE;
+        }
+
+        if (WIFEXITED(wait_status)) {
+            int code = WEXITSTATUS(wait_status);
+            if (code == 0 && is_computation_finished()) {
+                printf("[Parent %d] Tum adimlar basariyla bitti.\n", getpid());
+                break;
+            }
+            printf("[Parent %d] Child (PID=%d) exit kodu %d ile cikti, yeniden baslatiliyor...\n", getpid(), pid, code);
+        } else if (WIFSIGNALED(wait_status)) {
+            int sig = WTERMSIG(wait_status);
+            printf("[Parent %d] Child (PID=%d) %d numarali sinyal ile kesildi, yeniden baslatiliyor...\n", getpid(), pid, sig);
+        }
+
+        sleep(1);
+    }
+
+    return EXIT_SUCCESS;
+}
