@@ -144,7 +144,21 @@ static int is_computation_finished(void) {
     return 0;
 }
 
+static void remove_if_exists(const char *path) {
+    if (access(path, F_OK) == 0) {
+        if (unlink(path) == 0) {
+            printf("[Parent %d] %s silindi.\n", getpid(), path);
+        } else {
+            perror("unlink basarisiz");
+        }
+    }
+}
+
 int main(void) {
+
+    remove_if_exists(CHECKPOINT_FILE);
+    remove_if_exists(TEMP_FILE);
+
     int attempt = 0;
 
     while (!is_computation_finished()) {
