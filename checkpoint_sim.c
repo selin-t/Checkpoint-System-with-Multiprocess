@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -12,6 +13,7 @@
 #define STEP_INTERVAL 10
 #define CHECKPOINT_FILE "checkpoint.txt"
 #define TEMP_FILE "checkpoint.tmp"
+#define LOCK_FILE "checkpoint.lock"
 
 #define BAR_WIDTH 10
 #define CLEAR_LINE "\r\033[K"
@@ -21,11 +23,54 @@ typedef struct {
     long long current_sum;
 } Checkpoint;
 
+typedef struct {
+    int fd;
+} InstanceLock;
+
 static volatile sig_atomic_t stop_requested = 0;
 
 static void handle_child_signal(int sig) {
     (void)sig;
     stop_requested = 1;
+}
+
+static int acquire_instance_lock(InstanceLock *lock, const char *path) {
+    int fd = open(path, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) {
+        perror("lock dosyasi acilamadi");
+        return -1;
+    }
+
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+            fprintf(stderr, "\nProgram zaten calisiyor.\n");
+        } else {
+            perror("\nflock basarisiz");
+        }
+        close(fd);
+        return 0;
+    }
+
+    if (ftruncate(fd, 0) == 0) {
+        char buf[64];
+        int len = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+        if (len > 0) {
+            ssize_t written = write(fd, buf, (size_t)len);
+            (void)written;
+        }
+    }
+
+    lock->fd = fd;
+    return 1;
+}
+
+static void release_instance_lock(InstanceLock *lock, const char *path) {
+    if (lock->fd >= 0) {
+        flock(lock->fd, LOCK_UN);
+        close(lock->fd);
+        lock->fd = -1;
+    }
+    unlink(path);
 }
 
 static void print_progress(int n, long long sum, int checkpointed) {
@@ -177,11 +222,17 @@ static void remove_if_exists(const char *path) {
 }
 
 int main(void) {
+    InstanceLock lock = { .fd = -1 };
+    int lock_state = acquire_instance_lock(&lock, LOCK_FILE);
+    if (lock_state <= 0) {
+        return EXIT_FAILURE;
+    }
 
     remove_if_exists(CHECKPOINT_FILE);
     remove_if_exists(TEMP_FILE);
 
     int attempt = 0;
+    int exit_code = EXIT_SUCCESS;
 
     while (!is_computation_finished()) {
         attempt++;
@@ -189,10 +240,12 @@ int main(void) {
 
         if (pid < 0) {
             perror("fork basarisiz");
-            return EXIT_FAILURE;
+            exit_code = EXIT_FAILURE;
+            break;
         }
 
         if (pid == 0) {
+            close(lock.fd);
             run_worker();
         }
 
@@ -206,7 +259,8 @@ int main(void) {
                 continue;
             }
             perror("waitpid hatasi");
-            return EXIT_FAILURE;
+            exit_code = EXIT_FAILURE;
+            break;
         }
 
         if (WIFEXITED(wait_status)) {
@@ -224,5 +278,6 @@ int main(void) {
         sleep(1);
     }
 
-    return EXIT_SUCCESS;
+    release_instance_lock(&lock, LOCK_FILE);
+    return exit_code;
 }
